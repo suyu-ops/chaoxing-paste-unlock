@@ -2,7 +2,7 @@
 // @name         学习通绕过解锁粘贴限制
 // @namespace    https://github.com/suyu-ops/chaoxing-paste-unlock
 // @version      1.4.2
-// @description  解锁学习通全部粘贴限制（含考试/测验与学校定制版），覆盖代码编辑区、UE编辑器、讨论区，保留原生粘贴与图片上传
+// @description  解锁学习通粘贴限制并支持在 UEditor 作答框粘贴附件文件
 // @author       suyu
 // @match        *://*.chaoxing.com/*
 // @match        *://mooc1-*.chaoxing.com/*
@@ -33,7 +33,7 @@
 //  · 主文档与同源 iframe 自动扫描，SPA 路由切换后自动重新挂载
 //
 // 粘贴行为
-//  · 不接管图片与附件：剪贴板含文件时直接放行，交给平台原生的上传链路
+//  · 纯图片由平台处理，其他文件直接上传并写入当前 UEditor 的附件卡片
 //  · 纯文本按编辑器类型分别处理：
 //      CM5  捕获阶段记录，交给 CodeMirror 原生插入
 //      CM6  直接 dispatch，标记为普通输入事件
@@ -177,6 +177,226 @@
             if (h) return htmlToText(h);
         } catch (e) {}
         return '';
+    }
+
+    function clipboardFiles(cd) {
+        var files = [];
+        if (!cd) return files;
+        try {
+            if (cd.items) {
+                for (var i = 0; i < cd.items.length; i++) {
+                    var item = cd.items[i];
+                    if (item && item.kind === 'file' && typeof item.getAsFile === 'function') {
+                        var file = item.getAsFile();
+                        if (file && files.indexOf(file) === -1) files.push(file);
+                    }
+                }
+            }
+        } catch (e) {}
+        if (!files.length) {
+            try {
+                if (cd.files) for (var j = 0; j < cd.files.length; j++) files.push(cd.files[j]);
+            } catch (e) {}
+        }
+        return files;
+    }
+
+    function isClipboardImage(file) {
+        if (!file) return false;
+        try {
+            if (/^image\//i.test(file.type || '')) return true;
+            return /\.(png|jpe?g|gif|webp|bmp|svg|tiff?)$/i.test(file.name || '');
+        } catch (e) { return false; }
+    }
+
+    // 只认当前编辑器的附件按钮。填空题也有 fileUrl，不能单靠它判断。
+    function ueHasAttachmentToolbar(editor, d) {
+        var frame = editor.iframe;
+        if (!frame || !frame.isConnected || frame.contentDocument !== d || editor.body !== d.body) return false;
+        var root = frame.closest('.edui-editor') || editor.container;
+        var button = root && root.querySelector('.edui-for-attachment_new');
+        return !!button && !button.matches('.edui-state-disabled, [aria-disabled="true"]') &&
+            !button.querySelector('.edui-state-disabled') && d.body.isContentEditable;
+    }
+
+    function attachmentUploadUrl(editor) {
+        var raw = editor.getOpt('fileUrl');
+        if (!raw) throw new Error('当前题目没有附件上传地址');
+        var url = new w.URL(raw, w.location.href);
+        if (url.origin !== w.location.origin || !/\/ueditorupload\/attachment\/?$/.test(url.pathname)) {
+            throw new Error('当前页面的附件地址不支持直传');
+        }
+        var host = editor.iframe.ownerDocument;
+        function field(id) {
+            var el = host.getElementById(id);
+            if (!el || !el.value) throw new Error('缺少上传参数，请保存后刷新页面');
+            return el.value;
+        }
+        url.searchParams.set('source', '1');
+        url.searchParams.set('enc2', field('uploadEnc'));
+        url.searchParams.set('t', field('uploadTimeStamp'));
+        url.searchParams.set('uid', field('userId'));
+        return url.href;
+    }
+
+    function uploadAttachment(url, file) {
+        return new Promise(function (resolve, reject) {
+            var xhr = new w.XMLHttpRequest();
+            xhr.open('POST', url, true);
+            xhr.withCredentials = true;
+            xhr.timeout = 30 * 60 * 1000;
+            xhr.onload = function () {
+                if (xhr.status < 200 || xhr.status >= 300) {
+                    reject(new Error('上传接口返回 HTTP ' + xhr.status));
+                    return;
+                }
+                var response;
+                try {
+                    var text = xhr.responseText.trim();
+                    // 部分旧版接口会把 JSON 包在 textarea 中。
+                    var wrapped = text.match(/^<textarea\b[^>]*>([\s\S]*)<\/textarea>$/i);
+                    response = JSON.parse(wrapped ? wrapped[1] : text);
+                } catch (e) {}
+                if (!response || response.state !== 'SUCCESS') {
+                    reject(new Error(response && (response.message || response.state) || '上传响应异常，请检查登录状态'));
+                    return;
+                }
+                resolve(response);
+            };
+            xhr.onerror = function () { reject(new Error('网络错误')); };
+            xhr.onabort = function () { reject(new Error('上传已中断')); };
+            xhr.ontimeout = function () { reject(new Error('上传超时')); };
+            var form = new w.FormData();
+            form.append('name', file.name);
+            form.append('type', file.type || 'application/octet-stream');
+            form.append('size', String(file.size));
+            form.append('lastModifiedDate', new Date(file.lastModified).toString());
+            form.append('upfile', file, file.name);
+            xhr.send(form);
+        });
+    }
+
+    function attachmentSize(bytes) {
+        if (bytes < 1024) return bytes + 'B';
+        if (bytes < 1048576) return (bytes / 1024).toFixed(2) + 'K';
+        return (bytes / 1048576).toFixed(2) + 'M';
+    }
+
+    // insertCloud 从 iframe.name 解码文件信息，作业正文还需要保留对应的属性。
+    function attachmentCard(response, file) {
+        var id = response.objectId || response.objectid;
+        if (!id && response.url) {
+            var params = new w.URL(response.url, w.location.href).searchParams;
+            id = params.get('objectId') || params.get('objectid');
+        }
+        if (!id || !/^[\w.-]+$/.test(id)) throw new Error('上传成功，但未取得有效的附件标识');
+        var data = {
+            objectid: String(id),
+            name: String(response.original || file.name),
+            type: String(response.fileType || file.name.split('.').pop()).replace(/^\./, '').toLowerCase(),
+            size: attachmentSize(Number(response.size) || file.size)
+        };
+        var frame = doc().createElement('iframe');
+        frame.className = 'attach-iframe';
+        frame.setAttribute('module', 'insertAttach');
+        frame.setAttribute('objectid', data.objectid);
+        frame.setAttribute('filename', data.name);
+        frame.setAttribute('filetype', data.type);
+        frame.setAttribute('filesize', data.size);
+        frame.setAttribute('name', w.btoa(encodeURIComponent(JSON.stringify(data))));
+        frame.setAttribute('frameborder', '0');
+        frame.setAttribute('scrolling', 'no');
+        frame.setAttribute('style', 'display:block;max-width:620px;width:100%;height:74px;');
+        frame.setAttribute('src', '/ananas/common-modules/attachment/insertCloud.html');
+        return {
+            id: data.objectid,
+            html: '<div class="editor-iframe" contenteditable="false">' + frame.outerHTML + '</div><p><br></p>'
+        };
+    }
+
+    function insertAttachmentCards(editor, d, point, cards) {
+        if (!ueHasAttachmentToolbar(editor, d)) return 0;
+        var body = d.body;
+        var before = new Set(body.querySelectorAll('iframe.attach-iframe'));
+        var range = editor.selection.getRange();
+        // 上传期间选区可能已移动，避免覆盖刚输入的文字。
+        if (point && body.contains(point.startContainer)) {
+            range.setStart(point.startContainer, point.startOffset);
+        } else {
+            range.setStart(body, body.childNodes.length);
+        }
+        range.collapse(true).select();
+        var html = '<p><br></p>' + cards.map(function (card) { return card.html; }).join('');
+        editor.execCommand('insertHTML', html, true);
+
+        var remaining = cards.map(function (card) { return card.id; });
+        body.querySelectorAll('iframe.attach-iframe').forEach(function (node) {
+            if (before.has(node)) return;
+            var index = remaining.indexOf(node.getAttribute('objectid'));
+            if (index !== -1) remaining.splice(index, 1);
+        });
+        return cards.length - remaining.length;
+    }
+
+    var ueAttachmentQueues = new WeakMap();
+
+    async function runAttachmentQueue(editor, d, queue) {
+        var cards = [], errors = [], inserted = 0;
+        try {
+            var url = attachmentUploadUrl(editor);
+            var maxSize = Math.min(Number(editor.getOpt('fileMaxSize')) || 524288000, 524288000);
+            for (var i = 0; i < queue.files.length; i++) {
+                if (!ueHasAttachmentToolbar(editor, d)) {
+                    errors.push('作答框已关闭，已停止上传');
+                    break;
+                }
+                var file = queue.files[i];
+                try {
+                    if (file.name.lastIndexOf('.') <= 0 || file.name.endsWith('.')) throw new Error('缺少扩展名');
+                    if (/\.(html|gif)$/i.test(file.name)) throw new Error('学习通本地附件不支持该格式');
+                    if (!file.size) throw new Error('空文件');
+                    if (file.size > maxSize) throw new Error('单个文件超过 ' + attachmentSize(maxSize));
+                    var response = await uploadAttachment(url, file);
+                    cards.push(attachmentCard(response, file));
+                } catch (err) {
+                    errors.push(file.name + '，' + err.message);
+                }
+            }
+            if (cards.length) inserted = insertAttachmentCards(editor, d, queue.point, cards);
+            if (inserted) {
+                notifyUeChanged(editor, d);
+                if (typeof editor.sync === 'function') editor.sync();
+            }
+        } catch (err) {
+            errors.push(cards.length ? '附件写入或同步异常，请检查当前题目' : err.message);
+        } finally {
+            ueAttachmentQueues.delete(editor);
+        }
+        var summary = '已插入 ' + inserted + ' 个附件';
+        if (inserted < cards.length) summary += '，另有 ' + (cards.length - inserted) + ' 个已上传但未确认插入';
+        if (errors.length) summary += '。' + errors[0] + (errors.length > 1 ? '（共 ' + errors.length + ' 项异常）' : '');
+        // 站点的 toast 可能用 HTML 展示消息，文件名和服务器提示都按文本处理。
+        showNotice(esc(summary));
+    }
+
+    function pasteUeAttachments(editor, d, files) {
+        var queue = ueAttachmentQueues.get(editor);
+        if ((queue ? queue.files.length : 0) + files.length > 50) {
+            showNotice('一次最多上传 50 个文件');
+            return;
+        }
+        if (queue) {
+            queue.files.push.apply(queue.files, files);
+            showNotice('已将文件加入当前题目的上传队列');
+            return;
+        }
+        var sel = d.getSelection();
+        var point = sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+        if (point) point.collapse(false);
+        queue = { files: files, point: point };
+        ueAttachmentQueues.set(editor, queue);
+        showNotice('正在上传 ' + files.length + ' 个附件，请等附件出现后再提交');
+        runAttachmentQueue(editor, d, queue);
     }
 
     /* ============================================================
@@ -406,6 +626,14 @@
         d.addEventListener('paste', function (e) {
             var cd = e.clipboardData || w.clipboardData;
             if (!cd) return;
+            var files = clipboardFiles(cd);
+            if (files.length && files.some(function (file) { return !isClipboardImage(file); })) {
+                if (!ueHasAttachmentToolbar(editor, d)) return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                pasteUeAttachments(editor, d, files);
+                return;
+            }
             if (clipboardHasFile(cd)) return;
             var text = clipboardText(cd);
             if (!text) return;
